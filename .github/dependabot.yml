@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Base images: node (verify stage) and distroless (runtime).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  # No dependencies today; this keeps it that way visibly if one is added.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly

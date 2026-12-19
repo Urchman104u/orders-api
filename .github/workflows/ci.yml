@@ -1,0 +1,177 @@
+# Continuous integration on GitHub: proves every commit is releasable.
+# Deployment is NOT done here. The Azure Pipelines definition
+# (azure-pipelines.yml) builds, signs and promotes through the shared
+# templates; the pipeline-contract job below keeps that file valid.
+name: ci
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "26"
+  TRIVY_VERSION: v0.77.0
+  KUBECONFORM_VERSION: v0.7.0
+
+jobs:
+  test:
+    name: Lint, unit + integration tests, coverage gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install (no dependencies; proves the lockfile is consistent)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Lint
+        run: npm run lint
+      - name: OpenAPI document is up to date
+        run: npm run openapi:check
+      - name: Tests with coverage thresholds (lines 90, branches 85, functions 90)
+        run: npm run test:ci
+
+  container:
+    name: Image build, smoke test, Trivy scan, SBOM
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint the Dockerfile
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+      - uses: docker/setup-buildx-action@v4
+      - name: Build (tests run inside the build)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          tags: orders-api:ci
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Image runs as non-root (65532)
+        run: test "$(docker image inspect -f '{{.Config.User}}' orders-api:ci)" = "65532:65532"
+      - name: Smoke test with the cluster's restrictions (read-only, no capabilities)
+        run: |
+          set -euo pipefail
+          docker run -d --name orders-api -p 8080:8080 \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e SHUTDOWN_DRAIN_MS=1000 orders-api:ci
+          for _ in $(seq 1 30); do
+            curl -fsS http://localhost:8080/healthz/ready && break
+            sleep 1
+          done
+          curl -fsS -X POST http://localhost:8080/api/orders \
+            -H 'content-type: application/json' -H 'idempotency-key: smoke-1' \
+            -d '{"customerId":"smoke","currency":"NGN","items":[{"sku":"BOOK-1","quantity":2,"unitPriceMinor":1500}]}' \
+            | tee order.json
+          id="$(jq -r .id order.json)"
+          test "$(jq -r .totalMinor order.json)" = "3000"
+          curl -fsS "http://localhost:8080/api/orders/${id}" | jq -e '.status == "pending"'
+          curl -fsS http://localhost:8080/metrics | grep -q 'orders_created_total{currency="NGN"} 1'
+          curl -fsS http://localhost:8080/v3/api-docs | jq -e '.openapi == "3.1.0"'
+      - name: Graceful shutdown on SIGTERM
+        run: |
+          set -euo pipefail
+          docker stop --time 30 orders-api
+          docker logs orders-api > container.log
+          grep -q '"msg":"shutdown complete"' container.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' orders-api)" = "0"
+      - name: Trivy image scan (report)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: orders-api:ci
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+      - name: Upload scan results to code scanning
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+      - name: Trivy gate (fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: orders-api:ci
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: orders-api:ci
+          format: cyclonedx
+          output: sbom.cdx.json
+          exit-code: "0"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: sbom.cdx.json
+
+  manifests:
+    name: Kubernetes manifests (yamllint, kustomize, kubeconform)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: yamllint
+        run: |
+          pip install yamllint
+          yamllint --format github .
+      - name: Render the base and the example environment
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          kubectl kustomize deploy/base > build/base.yaml
+          kubectl kustomize deploy/examples/local | tee build/local.yaml
+      - name: Install kubeconform
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+      - name: Validate against Kubernetes and Gateway API schemas
+        run: |
+          kubeconform -strict -summary -output text \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            build
+
+  pipeline-contract:
+    name: Azure Pipelines contract (pinned template parameters)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: Unit tests for the contract check
+        run: python -m unittest discover -s tools/pipeline-contract -v
+      - name: Check azure-pipelines.yml against the pinned template on GitHub
+        run: python tools/pipeline-contract/check.py

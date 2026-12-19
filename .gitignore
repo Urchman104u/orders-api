@@ -1,0 +1,20 @@
+node_modules/
+coverage/
+build/
+*.log
+.env
+.env.*
+order.json
+container.log
+sbom.cdx.json
+trivy-*.sarif
+
+# Python (contract check)
+__pycache__/
+*.pyc
+.venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store

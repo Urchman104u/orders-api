@@ -1,0 +1,9 @@
+# Allow-list: send only what the build needs, so secrets, .git and local
+# files can never end up in the build context or an image layer.
+*
+!package.json
+!package-lock.json
+!src/
+!test/
+!scripts/
+!docs/openapi.json

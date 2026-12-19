@@ -1,0 +1,106 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-api
+  labels:
+    app.kubernetes.io/name: orders-api
+spec:
+  # No replicas: the HorizontalPodAutoscaler owns the count, and Argo CD would
+  # otherwise reset it on every sync.
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orders-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: orders-api
+    spec:
+      serviceAccountName: orders-api
+      automountServiceAccountToken: false
+      # Must exceed SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS (5s + 20s).
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: orders-api
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: orders-api
+      containers:
+        # Keep this the FIRST container: the pipeline's rollout check reads
+        # .spec.template.spec.containers[0].image.
+        - name: orders-api
+          # Placeholder. Each environment patches in <acr>.azurecr.io/orders-api@sha256:...
+          image: orders-api:unset
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: SERVICE_NAME
+              value: orders-api
+            - name: SHUTDOWN_DRAIN_MS
+              value: "5000"
+            - name: SHUTDOWN_TIMEOUT_MS
+              value: "20000"
+            # Keep the V8 heap well inside the container memory limit.
+            - name: NODE_OPTIONS
+              value: --max-old-space-size=96
+          # ENVIRONMENT, LOG_LEVEL, ... are written by the delivery pipeline
+          # (PrepareCluster stage) just before each rollout. Optional, so the
+          # pod still starts on a namespace the pipeline has not reached yet.
+          envFrom:
+            - configMapRef:
+                name: orders-api-config
+                optional: true
+          startupProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL

@@ -1,0 +1,124 @@
+# =============================================================================
+# orders-api delivery pipeline (Azure Pipelines)
+#
+# All the logic lives in the shared templates repo; this file only says WHAT
+# to build and WHERE it goes. Extending (not including) the template means
+# this pipeline cannot skip the scan, sign and promote steps.
+#
+#   dev  branch -> sandbox: namespace orders-api-dev,  gitops/apps/orders-api/sandbox/dev
+#   main branch -> prod:    namespace orders-api-prod, gitops/apps/orders-api/prod
+#                           (Promote waits for approval on the orders-api-prod environment)
+#   pull requests          -> build, test and scan only; nothing is deployed
+#
+# Values marked CHANGE ME come from your own Azure DevOps project and from
+# `terraform output` in aks-gitops-platform. See docs/SETUP.md.
+# The GitHub Actions workflow (.github/workflows/ci.yml) checks this file
+# against the template's parameter contract on every push.
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - dev
+      - main
+  paths:
+    exclude:
+      - README.md
+      - CHANGELOG.md
+      - docs/*
+      - .github/*
+
+pr:
+  branches:
+    include:
+      - dev
+      - main
+  paths:
+    exclude:
+      - README.md
+      - CHANGELOG.md
+      - docs/*
+
+resources:
+  repositories:
+    # Shared templates, pinned to a release tag: a template change never
+    # reaches this service until the tag is bumped here, in a reviewed PR.
+    - repository: templates
+      type: github
+      name: Urchman104u/azure-pipelines-templates
+      endpoint: github-urchman104u           # CHANGE ME: GitHub service connection
+      ref: refs/tags/v1.1.0
+    # The GitOps repo Argo CD watches. Promote commits the image digest here.
+    - repository: gitops
+      type: github
+      name: Urchman104u/aks-gitops-platform
+      endpoint: github-urchman104u           # needs write access (Promote pushes)
+      ref: refs/heads/main
+
+extends:
+  template: templates/ci-cloud-workflow.yml@templates
+  parameters:
+    serviceName: orders-api
+    imageRepository: orders-api
+    k8sDeploymentName: orders-api
+    k8sServiceName: orders-api
+    k8sServicePort: '80'
+
+    # The Dockerfile is self-contained: lint, tests with a coverage gate and
+    # the OpenAPI drift check run inside `docker build`.
+    appType: container-only
+
+    containerRegistry: acraksplatdevchangeme  # CHANGE ME: terraform output acr_login_server, without .azurecr.io
+    dockerfilePath: $(Build.SourcesDirectory)/Dockerfile
+    buildContext: $(Build.SourcesDirectory)
+    trivyVersion: '0.77.0'
+    # Turn on after creating a cosign key in Key Vault (docs/SETUP.md, step 7).
+    signImages: false
+
+    # The cluster API only accepts your IP (authorized ranges), so the agent
+    # runs on your machine. Microsoft-hosted agents cannot reach it.
+    agentPool: lab-agents
+
+    prodBranches:
+      - main
+    securityGateBranches:
+      - main
+    protectedPrTargets: 'refs/heads/main'
+
+    gitOpsRepoAlias: gitops
+    gitOpsBranch: main
+    gitOpsManifestRoot: gitops/apps
+    rolloutTimeoutSeconds: 300
+
+    # Non-secret settings, written to ConfigMap orders-api-config before each
+    # rollout (the template adds ENVIRONMENT). Secrets never go here.
+    appConfig:
+      LOG_LEVEL: info
+
+    includeApimSync: false
+    enableSonar: false
+    enablePrNotify: false
+
+    # One lab cluster hosts both destinations, in separate namespaces.
+    sandbox:
+      armServiceConnection: azure-aks-lab
+      apimServiceConnection: azure-aks-lab
+      adoEnvironment: orders-api-sandbox
+      aksClusterName: aks-aksplat-dev
+      aksResourceGroup: rg-aksplat-dev
+      namespace: orders-api                  # prefix: becomes orders-api-<branch>
+      keyVaultName: ''                       # only used when signImages is true
+      cosignKeyName: ''
+      apimInstanceName: ''
+      apimResourceGroup: ''
+    prod:
+      armServiceConnection: azure-aks-lab
+      apimServiceConnection: azure-aks-lab
+      adoEnvironment: orders-api-prod        # add an Approvals check here
+      aksClusterName: aks-aksplat-dev
+      aksResourceGroup: rg-aksplat-dev
+      namespace: orders-api-prod
+      keyVaultName: ''
+      cosignKeyName: ''
+      apimInstanceName: ''
+      apimResourceGroup: ''

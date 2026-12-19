@@ -1,0 +1,20 @@
+# The shape of orders-api in Kubernetes, owned by the app team and versioned
+# with the code. Environments do NOT live here: the GitOps repo
+# (aks-gitops-platform, gitops/apps/orders-api/...) pulls this base at a
+# release tag and adds the namespace, hostname and the image digest that the
+# delivery pipeline promotes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: orders
+      app.kubernetes.io/managed-by: argocd
+    includeSelectors: false
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - hpa.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+  - httproute.yaml

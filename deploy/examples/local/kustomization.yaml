@@ -1,0 +1,28 @@
+# Example environment, shaped exactly like the folders in the GitOps repo
+# (aks-gitops-platform: gitops/apps/orders-api/sandbox/<branch>/). CI renders
+# it to prove the base still composes with a real environment patch; it is
+# also handy for a local cluster (kind, k3d):
+#   kubectl apply -k deploy/examples/local
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: orders-api-local
+resources:
+  - namespace.yaml
+  - ../../base
+patches:
+  # In the GitOps repo the delivery pipeline rewrites this file's image line.
+  - path: deployment.yaml
+  - target:
+      kind: HTTPRoute
+      name: orders-api
+    patch: |-
+      - op: replace
+        path: /spec/hostnames/0
+        value: orders-api-local.lab.internal
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: orders-api
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
